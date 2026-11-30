@@ -16,7 +16,7 @@ and how it recovers when the consumer is killed, restarted or backfilled.
 
 ## Findings
 
-This project found [19 pipeline issues](docs/issues.md), of which five silently lost or corrupted data. These were discovered through experiments (including \~380 crash trials) and design review. Most issues led to a safeguard, and the key safeguards have a test or experiment to verify that the fix works and the absence of the safeguard would cause the expected problem.
+This project found [21 pipeline issues](docs/issues.md), of which six silently lost or corrupted data. These were discovered through experiments (including \~380 crash trials) and design review. Most issues led to a safeguard, and the key safeguards have a test or experiment to verify that the fix works and the absence of the safeguard would cause the expected problem. Two issues remain open.
 
 Issues are counted if they are defects or gaps in the pipeline itself, regardless of whether they shipped or were caught in review. Deliberate baselines, negative controls, and harness bugs are not counted. Silent means that data was permanently lost or the wrong content was served without an error. Temporary data absence is not counted as silent. 
 
@@ -30,7 +30,9 @@ Also, if the backfill crashes mid-copy and the pipeline is restarted, the lag lo
 
 ### Backfill crashes could result in permanent, silent data loss. 
 
-Early pipeline code relied on a Postgres CDC replication slot’s existence to indicate backfill completion. An experiment deliberately killed the backfill partway through the copy then restarted the pipeline normally, 20 times. All 20 trials lost data, with a  median of ~6,200 chunks and no errors logged. This happened because the pipeline saw a replication slot and assumed that meant the backfill completed successfully. So it skipped straight to streaming, and the rows that were never copied were permanently missing from the index. The fix was to write an explicit backfill completion marker, and have the pipeline do a rebuild on startup if the marker is absent. Experiments confirmed the marker worked, with 0 of the 20 trials losing data.
+Early pipeline code relied on a Postgres CDC replication slot’s existence to indicate backfill completion. An experiment deliberately killed the backfill partway through the copy then restarted the pipeline normally, 20 times. All 20 trials lost data, with a median of ~6,200 chunks and no errors logged. This happened because the pipeline saw a replication slot and assumed that meant the backfill completed successfully. So it skipped straight to streaming, and the rows that were never copied were permanently missing from the index. The fix was to write an explicit backfill completion marker, and have the pipeline do a rebuild on startup if the marker is absent. Experiments confirmed the marker worked, with 0 of the 20 trials losing data.
+
+This marker solves this crashed-backfill case, but the fix assumes the slot survives. A missing slot after a successful backfill still results in silent data loss. This issue is still open; see issue 20 in [docs/issues.md](docs/issues.md).
 
 ### Replaying replication rewinds the index.
 
@@ -45,7 +47,7 @@ line names the failure it answers (see `docs/fault_design.md` for the crash poin
 |---|---|---|
 | Chunking, insert-then-trim | Bodies are split into 200-character chunks (`common.chunk_body`) with deterministic point ids. An UPDATE upserts the new chunks, then deletes the article's chunks beyond the new count (`trim`, the default). | Delete-then-insert (`correct` mode, so named because its end state is right, with no orphans, unlike `naive`) leaves the article with no points between the two steps; plain upsert (`naive`) leaves orphan chunks when the text gets shorter. A crash between trim's two steps leaves a stale tail instead. |
 | Snapshot-then-stream backfill | The slot is created with `EXPORT_SNAPSHOT`, and the copy reads the table through that snapshot, so the copy and the stream meet at one WAL position (the slot's consistent point). Nothing is copied twice or falls in between. | Copying the rows first and then streaming (or creating the slot and then running a plain `SELECT`) loses or double-applies changes committed during the copy. Lag looks healthy while ~10k chunks are missing. |
-| Backfill completion marker | A marker in Qdrant records that a copy finished and which collection the slot feeds. Without it a plain start runs a full backfill instead of streaming. | `kill -9` mid-backfill leaves the slot behind; a plain restart would stream onto the half-built index and never fill the gap. |
+| Backfill completion marker | A marker in Qdrant records that a copy finished and which collection the slot feeds. Without it a plain start runs a full backfill instead of streaming. | `kill -9` mid-backfill leaves the slot behind; a plain restart would stream onto the half-built index and never fill the gap. It covers a crashed backfill, but not a slot that disappears after a successful backfill (see [docs/issues.md](docs/issues.md) #20, open). |
 | Alias-swap rebuilds | Readers query the alias `article_chunks`. A backfill builds a new physical collection and repoints the alias when done. | A rebuild that deletes and recreates the collection readers query leaves them with an empty or missing index meanwhile. |
 | Version guard with tombstones | Each change's LSN is the article's version, kept in a paired versions collection that swaps with the chunks. A replayed change with a lower LSN is skipped. Deletes leave tombstones. | Acks are batched, so a crash replays up to about 10 s of already-applied changes, which can rewind an article through its history or resurrect a deleted one. |
 | TOAST placeholder handling | `test_decoding` prints `unchanged-toast-datum` for a large column an UPDATE didn't touch. The parser drops those columns, so the placeholder never becomes data. An UPDATE without `body` refreshes the payload only (no re-chunk, no re-embed); an INSERT without `body` is logged and skipped. | Treating the placeholder as the body would replace the article's chunks with the literal text `unchanged-toast-datum`. |
@@ -251,6 +253,7 @@ Experiment output goes to `results/`, which is created on first use and is not c
   later).
 - **Naive chunking:** fixed 200-character chunks, deliberately simple so chunk boundaries are predictable.
 - **One consumer at a time:** by design, enforced by the advisory lock.
+- **Slot loss is not handled yet:** a dropped or invalidated replication slot is not handled (#20 and #21 in [docs/issues.md](docs/issues.md), both open).
 
 ## Troubleshooting
 
